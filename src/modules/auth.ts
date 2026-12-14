@@ -75,4 +75,42 @@ export class AuthService {
     const hash=await this.hash(password);
     this.db.transaction(()=>{this.db.prepare('UPDATE users SET password_hash=? WHERE id=?').run(hash,user.id);this.logoutAll(user.id);}).immediate();
   }
+  resolveUnifiedUser(u:{id:string;username:string;name:string|null}, ownerUserId?:string): UserRow {
+    const isOwner = Boolean(ownerUserId && u.id === ownerUserId);
+    const byUnified = this.db.prepare('SELECT * FROM users WHERE clerk_user_id=?').get(u.id) as UserRow|undefined;
+    if (byUnified) {
+      if (isOwner && byUnified.role !== 'admin') {
+        this.db.prepare("UPDATE users SET role='admin' WHERE id=?").run(byUnified.id);
+        return { ...byUnified, role: 'admin' };
+      }
+      return byUnified;
+    }
+    const cleanName = (u.username || '').replace(/[^A-Za-z0-9_]/g, '_').slice(0, 20);
+    if (cleanName.length >= 3) {
+      const byUsername = this.db.prepare('SELECT * FROM users WHERE username=? AND clerk_user_id IS NULL').get(cleanName) as UserRow|undefined;
+      if (byUsername) {
+        const nextRole = isOwner ? 'admin' : byUsername.role;
+        this.db.prepare('UPDATE users SET clerk_user_id=?, role=? WHERE id=?').run(u.id, nextRole, byUsername.id);
+        return { ...byUsername, clerk_user_id: u.id, role: nextRole };
+      }
+    }
+    let candidate = cleanName.length >= 3 ? cleanName : 'player_' + randomBytes(3).toString('hex');
+    for (let i = 0; i < 10; i++) {
+      const exists = this.db.prepare('SELECT 1 FROM users WHERE username=?').get(candidate);
+      if (!exists) break;
+      candidate = (cleanName.slice(0, 13) || 'player') + '_' + randomBytes(3).toString('hex');
+    }
+    const displayName = (u.name && u.name.trim() ? u.name.trim() : candidate).slice(0, 24);
+    const created: UserRow = {
+      id: randomUUID(),
+      username: candidate,
+      display_name: displayName,
+      password_hash: '',
+      role: isOwner ? 'admin' : 'player',
+      created_at: this.config.now(),
+      clerk_user_id: u.id,
+    };
+    this.db.prepare('INSERT INTO users (id,username,display_name,password_hash,role,created_at,clerk_user_id) VALUES (@id,@username,@display_name,@password_hash,@role,@created_at,@clerk_user_id)').run(created);
+    return created;
+  }
 }

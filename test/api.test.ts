@@ -9,6 +9,7 @@ import { createConfig } from '../src/config.js';
 import { openDb,migrate } from '../src/db/index.js';
 import { buildApp } from '../src/app.js';
 import { backup,restore,verifyBackup } from '../src/modules/backups.js';
+import { createTestSigner } from '../src/lib/dkz-gate/test-signer.js';
 
 const password='test-password-29!';
 async function fixture(overrides:Parameters<typeof createConfig>[0]={}) {
@@ -251,4 +252,33 @@ test('backup integrity verification and restoration retain accounts, versions an
     await writeFile(path.join(directory,'manifest.json'),JSON.stringify(snapshot));
     await assert.rejects(verifyBackup(directory));
   }finally{restored?.close();await f.close();}
+});
+
+test('unified dkz-auth SSO preserves existing accounts and bridges HttpOnly session cookie for game iframes',async()=>{
+  const signer=createTestSigner();
+  const f=await fixture({auth:{jwtKey:signer.jwtKey,accountsUrl:'https://accounts.dkz12345.com',ownerUserId:'user_owner'}});
+  try{
+    assert.deepEqual((await f.call('GET','/api/v1/auth/config')).json(),{sso:true,accountsUrl:'https://accounts.dkz12345.com'});
+    // 1. Existing local user with cloud save is auto-linked by username and keeps saves
+    await f.game();
+    const legacy=await f.user('legacy_player');
+    await f.call('PUT','/api/v1/games/clicker/saves/auto',save(0,{level:42}),legacy.cookie);
+    const legacyToken=signer.token({sub:'user_legacy_1',username:'legacy_player',name:'Legacy',azp:f.config.publicOrigin});
+    const res1=await f.call('GET','/api/v1/auth/me',undefined,undefined,{authorization:'Bearer '+legacyToken});
+    assert.equal(res1.statusCode,200);
+    assert.equal(res1.json().user.id,legacy.user.id);
+    // Bearer auth sets HttpOnly __dkz_session cookie so game iframes stay authenticated
+    const rawCookie=String(res1.headers['set-cookie']);
+    assert.match(rawCookie,/__dkz_session=/);
+    assert.match(rawCookie,/HttpOnly/);
+    const bridgeCookie=rawCookie.split(';')[0];
+    const saved=await f.call('GET','/api/v1/games/clicker/saves/auto',undefined,bridgeCookie);
+    assert.equal(saved.statusCode,200);
+    assert.deepEqual(saved.json().data,{level:42});
+    // 2. Owner unified account gets admin role automatically
+    const ownerToken=signer.token({sub:'user_owner',username:'leo',name:'Leo',azp:f.config.publicOrigin});
+    const ownerMe=await f.call('GET','/api/v1/auth/me',undefined,undefined,{authorization:'Bearer '+ownerToken});
+    assert.equal(ownerMe.json().user.role,'admin');
+    assert.equal((await f.call('GET','/api/v1/admin/games',undefined,undefined,{authorization:'Bearer '+ownerToken})).statusCode,200);
+  }finally{await f.close();}
 });

@@ -1,12 +1,19 @@
 import path from 'node:path';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
+export interface UnifiedAuthConfig {
+  jwtKey: string;
+  issuer?: string;
+  accountsUrl: string;
+  ownerUserId?: string;
+}
 export interface Config {
   host: string; port: number; publicOrigin: string; allowedOrigins: string[];
   dataDir: string; publicDir: string; sdkDir: string; cookieSecure: boolean; cookieName: string;
   trustProxy: boolean; sessionTtlMs: number; saveMaxBytes: number; saveMaxSlots: number;
   uploadMaxBytes: number; extractMaxBytes: number; uploadMaxFiles: number;
   allowRegistration: boolean; apiDocs: boolean; spaFallback: boolean; xAccelRedirect: boolean;
+  auth: UnifiedAuthConfig | null;
   logger: boolean; logLevel: string; now: () => number;
 }
 export function loadEnv(): void {
@@ -24,6 +31,17 @@ export function createConfig(overrides: Partial<Config> = {}, env = process.env)
     if (!['true', 'false'].includes(env[key]!)) throw new Error('Invalid boolean: ' + key);
     return env[key] === 'true';
   };
+  const jwtKey = env.DKZ_AUTH_JWT_KEY_FILE
+    ? readFileSync(env.DKZ_AUTH_JWT_KEY_FILE, 'utf8')
+    : env.DKZ_AUTH_JWT_KEY?.replace(/\\n/g, '\n');
+  const auth: UnifiedAuthConfig | null = jwtKey
+    ? {
+        jwtKey,
+        ...(env.DKZ_AUTH_ISSUER ? { issuer: env.DKZ_AUTH_ISSUER } : {}),
+        accountsUrl: (env.DKZ_AUTH_ACCOUNTS_URL ?? 'https://accounts.dkz12345.com').replace(/\/+$/, ''),
+        ...(env.OWNER_USER_ID || env.OWNER_CLERK_USER_ID ? { ownerUserId: env.OWNER_USER_ID || env.OWNER_CLERK_USER_ID } : {}),
+      }
+    : null;
   const publicOrigin = env.PUBLIC_ORIGIN ?? 'http://localhost:3220';
   const cookieSecure = bool('COOKIE_SECURE', false);
   const config: Config = {
@@ -36,6 +54,7 @@ export function createConfig(overrides: Partial<Config> = {}, env = process.env)
     uploadMaxBytes: num('UPLOAD_MAX_BYTES', 52428800), extractMaxBytes: num('EXTRACT_MAX_BYTES', 209715200),
     uploadMaxFiles: num('UPLOAD_MAX_FILES', 10000), allowRegistration: bool('ALLOW_REGISTRATION', true),
     apiDocs: bool('API_DOCS', true), spaFallback: bool('SPA_FALLBACK', false), xAccelRedirect: bool('X_ACCEL_REDIRECT', false),
+    auth,
     logger: true, logLevel: env.LOG_LEVEL ?? 'info', now: Date.now, ...overrides,
   };
   config.publicOrigin = new URL(config.publicOrigin).origin;

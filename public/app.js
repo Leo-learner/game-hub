@@ -1,7 +1,9 @@
-// Leo's Game Hub 正式前端：原生 JS + /sdk/game-hub.js，hash 路由（无需 SPA_FALLBACK）。
+// Leo's Game Hub 正式前端：原生 JS + /sdk/game-hub.js + dkz-boot 统一登录，hash 路由（无需 SPA_FALLBACK）。
 import { createClient, ApiError } from '/sdk/game-hub.js';
+import { bootDkzAuth } from '/vendor/dkz-boot.js';
 
 const client = createClient();
+let dkzAuth = null;
 const root = document.getElementById('app');
 
 // ── 工具 ────────────────────────────────────────────────────────────────
@@ -38,7 +40,7 @@ const hash = s => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
 
 // ── 状态 ────────────────────────────────────────────────────────────────
 const S = {
-  booted: false, games: [], gamesErr: null, gamesLoading: true,
+  booted: false, sso: false, games: [], gamesErr: null, gamesLoading: true,
   user: null, saves: [], savesLoading: false,
   route: { name: 'home' }, sel: null, q: '', tag: '全部',
   auth: { open: false, mode: 'login', after: null, user: '', name: '', pw: '', err: {}, busy: false },
@@ -143,7 +145,10 @@ window.addEventListener('hashchange', onRoute);
 // ── 动作 ────────────────────────────────────────────────────────────────
 let toastTimer;
 function toast(msg) { clearTimeout(toastTimer); S.toast = msg; render(); toastTimer = setTimeout(() => { S.toast = null; render(); }, 2600); }
-function openAuth(mode, after) { Object.assign(S.auth, { open: true, mode: mode || 'login', after: after || null, err: {}, pw: '', busy: false }); render(); setTimeout(() => root.querySelector('#a-user')?.focus(), 0); }
+function openAuth(mode, after) {
+  if (S.sso && dkzAuth) { dkzAuth.signIn(location.href); return; }
+  Object.assign(S.auth, { open: true, mode: mode || 'login', after: after || null, err: {}, pw: '', busy: false }); render(); setTimeout(() => root.querySelector('#a-user')?.focus(), 0);
+}
 function closeAuth() { S.auth.open = false; render(); }
 
 async function submitAuth() {
@@ -183,6 +188,7 @@ async function logout(all) {
   try { await (all ? client.auth.logoutAll() : client.auth.logout()); }
   catch (e) { S.modal = null; return toast(errMsg(e)); }
   S.user = null; S.saves = []; S.modal = null; S.needsReload = false;
+  if (S.sso && dkzAuth) { await dkzAuth.signOut(location.origin + '/'); return; }
   toast(all ? '所有设备都已退出登录' : '已退出登录');
   if (S.route.name === 'profile') go({ name: 'home' });
 }
@@ -262,6 +268,7 @@ const actions = {
   mConfirm: async () => { const m = S.modal; if (!m || m.busy) return; m.busy = true; render(); await m.run(); if (S.modal === m) { m.busy = false; render(); } },
   mCancel: () => { S.modal = null; render(); },
   saveName, changePw,
+  openAccount: () => dkzAuth?.openAccount(location.href),
   stop: () => {},
 };
 const inputs = {
@@ -578,7 +585,13 @@ function profileView() {
       <div class="set-l"><div class="fs16 b">用户名</div><div class="fs13 lh16 muted2">用于登录，注册后不可修改。</div></div>
       <div class="set-r mono fs15 h44 row center">${u.username}</div>
     </section>
-    <section class="set-row">
+    ${S.sso ? html`<section class="set-row last">
+      <div class="set-l"><div class="fs16 b">dkz12345 统一账号</div><div class="fs13 lh16 muted2">密码修改与登录设备管理均在统一账号中心进行，退出后所有站点同步退出。</div></div>
+      <div class="set-r row wrap gap10">
+        <button class="btn btn-light h44 fs14" data-act="openAccount">管理统一账号</button>
+        <button class="btn btn-danger h44 fs14" data-act="logout">退出统一登录</button>
+      </div>
+    </section>` : html`<section class="set-row">
       <div class="set-l"><div class="fs16 b">修改密码</div><div class="fs13 lh16 muted2">修改成功后，其他设备上的登录会失效。</div></div>
       <div class="set-r col gap14">
         ${field('原密码', 's.old', s.old, s.err.old, 'current-password')}
@@ -590,7 +603,7 @@ function profileView() {
     <section class="set-row last">
       <div class="set-l"><div class="fs16 b">登录设备</div><div class="fs13 lh16 muted2">在公共电脑上登录过？可以让所有设备的登录一起失效。</div></div>
       <div class="set-r"><button class="btn btn-danger h44 fs14" data-act="logoutAll">退出所有设备</button></div>
-    </section>
+    </section>`}
   </div>`}
 </main>`;
 }
@@ -727,8 +740,35 @@ function render() {
 }
 
 // ── 启动 ────────────────────────────────────────────────────────────────
+async function syncUnifiedSession() {
+  if (!dkzAuth?.signedIn) return;
+  const token = await dkzAuth.getToken().catch(() => null);
+  if (!token) return;
+  const res = await fetch('/api/v1/auth/me', {
+    credentials: 'same-origin',
+    cache: 'no-store',
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  if (res.ok) {
+    const data = await res.json().catch(() => null);
+    if (data && 'user' in data) S.user = data.user;
+  }
+}
 (async () => {
-  try { S.user = await client.auth.me(); } catch { S.user = null; }
+  try {
+    const cfgRes = await fetch('/api/v1/auth/config', { cache: 'no-store' });
+    const cfg = cfgRes.ok ? await cfgRes.json() : { sso: false };
+    S.sso = Boolean(cfg?.sso);
+    if (S.sso) {
+      dkzAuth = await bootDkzAuth({ authUrl: cfg.accountsUrl }).catch(() => null);
+      if (dkzAuth?.signedIn) {
+        await syncUnifiedSession();
+        // Periodically refresh the HttpOnly __dkz_session cookie so game iframes stay signed in.
+        setInterval(() => { void syncUnifiedSession(); }, 180000);
+      }
+    }
+    if (!S.user) S.user = await client.auth.me();
+  } catch { S.user = null; }
   S.booted = true;
   onRoute();
   await Promise.all([loadGames(), loadSaves()]);

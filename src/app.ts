@@ -19,6 +19,7 @@ import { AuthService, publicUser } from './modules/auth.js';
 import { GameService } from './modules/games.js';
 import { SaveService } from './modules/saves.js';
 import { ReleaseService, safeRelative } from './modules/releases.js';
+import { createAuthGate, SESSION_COOKIE } from './lib/dkz-gate/dkz-gate.js';
 
 declare module 'fastify' {
   interface FastifyRequest { user:UserRow|null; sessionToken:string|null }
@@ -35,6 +36,7 @@ export async function buildApp(c:Config) {
   const db=openDb(c.dataDir);
   try {assertMigrated(db);}catch(e){db.close();throw e;}
   const auth=new AuthService(db,c);await auth.init();
+  const gate=c.auth?createAuthGate({jwtKey:c.auth.jwtKey,siteOrigin:c.publicOrigin,...(c.auth.issuer?{issuer:c.auth.issuer}:{}),accountsUrl:c.auth.accountsUrl}):null;
   const games=new GameService(db,c),saves=new SaveService(db,c,games),releases=new ReleaseService(db,c,games);
   app.decorate('db',db);app.decorate('services',{auth,games,saves,releases});
   app.decorateRequest('user',null);app.decorateRequest('sessionToken',null);
@@ -52,7 +54,7 @@ export async function buildApp(c:Config) {
   await app.register(rateLimit,{global:true,max:300,timeWindow:'1 minute',errorResponseBuilder:()=>({statusCode:429,code:'RATE_LIMITED',error:'Too Many Requests',message:'请求过于频繁'})});
   await app.register(multipart,{limits:{fileSize:c.uploadMaxBytes,files:1,fields:0,parts:1},throwFileSizeLimit:true});
   const setSession=(reply:FastifyReply,token:string)=>reply.setCookie(c.cookieName,token,{httpOnly:true,secure:c.cookieSecure,sameSite:'lax',path:'/',maxAge:Math.floor(c.sessionTtlMs/1000)});
-  const clearSession=(reply:FastifyReply)=>reply.clearCookie(c.cookieName,{httpOnly:true,secure:c.cookieSecure,sameSite:'lax',path:'/'});
+  const clearSession=(reply:FastifyReply)=>{reply.clearCookie(c.cookieName,{httpOnly:true,secure:c.cookieSecure,sameSite:'lax',path:'/'});reply.clearCookie(SESSION_COOKIE,{httpOnly:true,secure:c.cookieSecure,sameSite:'lax',path:'/'});};
   app.addHook('onRequest',async(req,reply)=>{
     reply.header('X-Content-Type-Options','nosniff').header('Referrer-Policy','same-origin').header('X-Request-Id',req.id);
     if(req.url.startsWith('/api/'))reply.header('Cache-Control','no-store');
@@ -61,12 +63,26 @@ export async function buildApp(c:Config) {
       const origin=req.headers.origin;
       if(origin!==undefined&&!c.allowedOrigins.includes(origin))fail(403,'ORIGIN_REJECTED','请求来源不允许');
     }
-    const token=req.cookies[c.cookieName];
-    const session=auth.lookup(token);
-    if(session){
-      req.user=session.user;req.sessionToken=token!;
-      if(session.renew){auth.touch(token!);setSession(reply,token!);}
-    }else if(token)clearSession(reply);
+    if(gate){
+      const unified=gate.authenticate(req.headers);
+      if(unified.ok){
+        req.user=auth.resolveUnifiedUser(unified.user,c.auth?.ownerUserId);
+        if(unified.source==='bearer'){
+          const raw=req.headers.authorization?.match(/^Bearer\s+(\S+)$/i)?.[1];
+          if(raw)reply.setCookie(SESSION_COOKIE,raw,{httpOnly:true,secure:c.cookieSecure,sameSite:'lax',path:'/',maxAge:300});
+        }
+      }else if(req.cookies[SESSION_COOKIE]){
+        reply.clearCookie(SESSION_COOKIE,{httpOnly:true,secure:c.cookieSecure,sameSite:'lax',path:'/'});
+      }
+    }
+    if(!req.user){
+      const token=req.cookies[c.cookieName];
+      const session=auth.lookup(token);
+      if(session){
+        req.user=session.user;req.sessionToken=token!;
+        if(session.renew){auth.touch(token!);setSession(reply,token!);}
+      }else if(token)clearSession(reply);
+    }
     const expected=req.headers['x-gamehub-user'];
     if(expected!==undefined&&expected!==req.user?.id)fail(409,'ACCOUNT_CHANGED','当前账号已变化，请重新读取登录状态');
   });
@@ -115,6 +131,7 @@ export async function buildApp(c:Config) {
   add('POST','/auth/logout-all','logoutAll','Auth',{response:T.Ref(S.Ok),auth:'user'},async(req,reply)=>{
     auth.logoutAll(req.user!.id);clearSession(reply);return {ok:true};
   });
+  add('GET','/auth/config','getAuthConfig','Auth',{response:T.Object({sso:T.Boolean(),accountsUrl:T.String()})},async()=>({sso:Boolean(c.auth),accountsUrl:c.auth?.accountsUrl??'https://accounts.dkz12345.com'}));
   add('GET','/auth/me','getCurrentUser','Auth',{response:T.Ref(S.UserEnvelope)},async req=>({user:req.user?publicUser(req.user):null}));
   add('PATCH','/auth/me','updateProfile','Auth',{body:T.Object({displayName:T.String({minLength:1,maxLength:24})},{additionalProperties:false}),response:T.Ref(S.UserEnvelope),auth:'user'},
     async req=>({user:publicUser(auth.updateName(req.user!,req.body.displayName))}));
